@@ -7,6 +7,10 @@ import { destinations, estimate, offers, products, sampleSizes } from './public/
 import { createStripeCheckout, shippingCountries, stripeMode, verifyStripeCheckout } from './stripe-checkout.js';
 import { loadPricebook } from './pricebook.js';
 import { trackingView } from './project-tracking.js';
+import { quoteCheckout } from './public/shipping.js';
+import { smtpConfig, sendSmtp } from './mail.js';
+import { legalDocument, legalPaths } from './legal.js';
+import { sendPurchaseReports } from './purchase-report.js';
 
 const pricebook=loadPricebook(process.env.OEM_PRICEBOOK_FILE,stripeMode());
 
@@ -46,7 +50,7 @@ db.exec(`
   );
   CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id),
-    recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, created TEXT NOT NULL
+    recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, created TEXT NOT NULL, sent TEXT
   );
   CREATE TABLE IF NOT EXISTS provider_events (id TEXT PRIMARY KEY, created TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS invoice_payment_links (
@@ -57,7 +61,16 @@ db.exec(`
     id TEXT PRIMARY KEY, access_key TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, amount INTEGER NOT NULL,
     configuration TEXT, mode TEXT NOT NULL, status TEXT NOT NULL, created TEXT NOT NULL,
     provider_id TEXT UNIQUE, checkout_url TEXT, project TEXT REFERENCES projects(id), delivery TEXT,
-    tracking TEXT
+    tracking TEXT, shipping_cents INTEGER NOT NULL DEFAULT 0, tax_cents INTEGER NOT NULL DEFAULT 0,
+    ship_country TEXT, marketing_consent INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE IF NOT EXISTS order_outbox (
+    id INTEGER PRIMARY KEY, order_id TEXT NOT NULL, recipient TEXT NOT NULL,
+    subject TEXT NOT NULL, body TEXT NOT NULL, created TEXT NOT NULL, sent TEXT
+  );
+  CREATE TABLE IF NOT EXISTS purchase_events (
+    id TEXT PRIMARY KEY, order_id TEXT NOT NULL UNIQUE, amount INTEGER NOT NULL,
+    currency TEXT NOT NULL, transaction_id TEXT NOT NULL, livemode INTEGER NOT NULL, created TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS store_stripe_payments (
     order_id TEXT PRIMARY KEY REFERENCES store_orders(id), intent TEXT NOT NULL UNIQUE,
@@ -70,6 +83,22 @@ const get = (sql, ...p) => db.prepare(sql).get(...p);
 const all = (sql, ...p) => db.prepare(sql).all(...p);
 const run = (sql, ...p) => db.prepare(sql).run(...p);
 const now = () => new Date().toISOString();
+function addColumn(table, name, definition) {
+  const cols = db.prepare('PRAGMA table_info('+table+')').all();
+  if (!cols.some(col => col.name === name)) db.exec('ALTER TABLE '+table+' ADD COLUMN '+definition);
+}
+addColumn('outbox','sent','sent TEXT');
+addColumn('store_orders','shipping_cents','shipping_cents INTEGER NOT NULL DEFAULT 0');
+addColumn('store_orders','tax_cents','tax_cents INTEGER NOT NULL DEFAULT 0');
+addColumn('store_orders','ship_country','ship_country TEXT');
+addColumn('store_orders','marketing_consent','marketing_consent INTEGER NOT NULL DEFAULT 0');
+const purchaseQueue = [];
+function isProduction() {
+  return process.env.NODE_ENV === 'production' || process.env.OEM_PUBLIC === 'true';
+}
+function orderCharge(order) {
+  return order.amount + (order.shipping_cents || 0) + (order.tax_cents || 0);
+}
 const roles = ['sales','ops','finance','owner'];
 const flows = { sample: ['sample_due','sampling'], deposit: ['deposit_due','production'], balance: ['balance_due','ready'] };
 const currencies = ['USD','HKD','EUR'];
@@ -92,9 +121,19 @@ function currency(value) {
   return value;
 }
 function atomic(work) {
+  const queued = purchaseQueue.length;
   db.exec('BEGIN IMMEDIATE');
-  try { const result = work(); db.exec('COMMIT'); return result; }
-  catch (err) { db.exec('ROLLBACK'); throw err; }
+  try {
+    const result = work();
+    db.exec('COMMIT');
+    scheduleMail();
+    flushPurchases();
+    return result;
+  } catch (err) {
+    db.exec('ROLLBACK');
+    purchaseQueue.length = queued;
+    throw err;
+  }
 }
 function audit(p, actor, label) {
   run('INSERT INTO audit(project,label,actor,created) VALUES(?,?,?,?)',p.id,label,actor,now());
@@ -103,6 +142,53 @@ function email(p, subject, body) {
   run('INSERT INTO outbox(project,recipient,subject,body,created) VALUES(?,?,?,?,?)',p.id,
     JSON.parse(p.buyer).email,p.id+' · '+subject,body+'\n\nProject number: '+p.id+
       '\nTrack status with your email: '+localUrl+'/#track\n\nOpen private project: '+localUrl+'/#buyer/'+p.token,now());
+}
+function queueOrderReceipt(order, delivery, projectId) {
+  const shipping = order.shipping_cents || 0;
+  const tax = order.tax_cents || 0;
+  const dollars = (cents) => 'USD '+(cents/100).toFixed(2);
+  let link = '';
+  if (projectId) {
+    const token = get('SELECT token FROM projects WHERE id=?', projectId)?.token;
+    if (token) link = '\n\nOpen your project: '+localUrl+'/#buyer/'+token;
+  }
+  const body = 'Payment received for '+order.id+'.\nGoods '+dollars(order.amount)+'\nShipping '+dollars(shipping)+
+    '\nTax '+dollars(tax)+'\nTotal '+dollars(order.amount+shipping+tax)+link+
+    '\n\nTrack status with your email: '+localUrl+'/#track';
+  run('INSERT INTO order_outbox(order_id,recipient,subject,body,created) VALUES(?,?,?,?,?)',
+    order.id, delivery.email, order.id+' · Payment received', body, now());
+}
+let mailScheduled = false;
+function scheduleMail() {
+  if (mailScheduled) return;
+  mailScheduled = true;
+  setImmediate(() => {
+    mailScheduled = false;
+    deliverPending().catch(() => console.error('Transactional email was not sent. The outbox still has a copy.'));
+  });
+}
+async function deliverPending() {
+  if (!smtpConfig().configured) return;
+  const batches = [
+    ['outbox', all('SELECT id, recipient, subject, body FROM outbox WHERE sent IS NULL')],
+    ['order_outbox', all('SELECT id, recipient, subject, body FROM order_outbox WHERE sent IS NULL')]
+  ];
+  for (const [table, rows] of batches) {
+    for (const row of rows) {
+      try {
+        await sendSmtp({ to: row.recipient, subject: row.subject, text: row.body });
+        run('UPDATE '+table+' SET sent=? WHERE id=?', now(), row.id);
+      } catch {
+        console.error('Transactional email was not sent. The outbox still has a copy.');
+      }
+    }
+  }
+}
+function flushPurchases() {
+  const batch = purchaseQueue.splice(0);
+  for (const purchase of batch) {
+    sendPurchaseReports(purchase).catch(() => console.error('Purchase report was not sent.'));
+  }
 }
 function update(p, actor, state, label, notify = true) {
   p.state = state;
@@ -125,7 +211,7 @@ function projectView(p, staff = false) {
   return { ...safe, buyer: JSON.parse(p.buyer), detail: JSON.parse(p.detail), bills: safeBills,
     ...(design ? {designPdf:design} : {}),
     events: all('SELECT label,created,actor FROM audit WHERE project=? ORDER BY id',p.id),
-    ...(safeBills.some(b => b.stage !== 'sample') ? { transfer } : {}),
+    ...(staff && safeBills.some(b => b.stage !== 'sample') ? { transfer } : {}),
     paymentHold: Boolean(openIssues(p.id).length), ...(staff ? {
       token, ledger: all('SELECT * FROM ledger WHERE project=? ORDER BY rowid',p.id),
       exceptions: all('SELECT * FROM exceptions WHERE project=? ORDER BY rowid',p.id),
@@ -597,8 +683,9 @@ function storeConfig(value) {
 function orderView(order, staff = false) {
   const project = order.project ? get('SELECT id, token FROM projects WHERE id=?',order.project) : null;
   const refunded = get('SELECT refunded FROM store_stripe_payments WHERE order_id=?',order.id)?.refunded || 0;
-  const status = refunded>=order.amount ? 'refunded' : refunded>0 ? 'partially_refunded' : order.status;
+  const status = refunded>=orderCharge(order) ? 'refunded' : refunded>0 ? 'partially_refunded' : order.status;
   return { id:order.id,kind:order.kind,amount:order.amount,status,refunded,mode:order.mode,
+    shipping:order.shipping_cents||0, tax:order.tax_cents||0, country:order.ship_country||null,
     created:order.created, configuration:JSON.parse(order.configuration),tracking:order.tracking,
     ...(project ? { projectToken:project.token,projectNumber:project.id } : {}),
     ...(staff ? { delivery:JSON.parse(order.delivery), project:order.project } : {}) };
@@ -623,10 +710,25 @@ function createOrder(body, mode) {
   }
   need(!configuration || configuration.min!==null,'This configuration needs an individual quote.',409);
   need(shippingCountries(body.kind).length,'Swatch shipping is not available for online checkout yet.',409);
+  const priced = priceCheckout(body, mode);
   const id = 'FORM-'+randomBytes(8).toString('hex').toUpperCase();
-  run('INSERT INTO store_orders(id,access_key,kind,amount,configuration,mode,status,created) VALUES(?,?,?,?,?,?,?,?)',
-    id,key,body.kind,offers[body.kind].cents,JSON.stringify(configuration),mode,'pending',now());
+  run('INSERT INTO store_orders(id,access_key,kind,amount,configuration,mode,status,created,shipping_cents,tax_cents,ship_country,marketing_consent) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+    id,key,body.kind,offers[body.kind].cents,JSON.stringify(configuration),mode,'pending',now(),
+    priced.shippingCents,priced.taxCents,priced.shipCountry,priced.consent);
   return get('SELECT * FROM store_orders WHERE id=?',id);
+}
+function priceCheckout(body, mode) {
+  const code = String(body.country || '').toUpperCase();
+  if (!code && mode === 'mock') return { shippingCents:0, taxCents:0, shipCountry:null, consent:0 };
+  need(code, 'Choose a shipping destination before checkout.');
+  if (body.kind === 'swatch') need(shippingCountries('swatch').includes(code), 'That destination is not open for swatch checkout.', 409);
+  const quote = quoteCheckout(body.kind, code, offers[body.kind].cents);
+  need(quote.ok, quote.error, 409);
+  if (body.kind === 'sample') need(body.withdrawal === 'yes', 'Confirm the custom-sample withdrawal notice before payment.');
+  return {
+    shippingCents: quote.shippingCents, taxCents: quote.taxCents, shipCountry: quote.country,
+    consent: body.marketingConsent === 'yes' ? 1 : 0
+  };
 }
 function completeStoreOrder(order, delivery, source) {
   if (order.status==='paid' || order.status==='shipped') return;
@@ -639,9 +741,9 @@ function completeStoreOrder(order, delivery, source) {
       quantity:selected.qty===500?'500+ pcs':selected.qty+' pcs',market:delivery.country,service:'ODM',
       intent:'bulk',brief:selected.summary+'\nIndicative bulk price '+product.format(selected.min/100)+'–'+
         product.format(selected.max/100)+' per piece. Store order '+order.id+'.'});
-    const quote = { version:1,service:order.amount,shipping:0,cents:order.amount,currency:'USD',
+    const quote = { version:1,service:order.amount,shipping:order.shipping_cents||0,cents:order.amount,currency:'USD',
       deliverables:'One physical sample from the selected base pattern',revisions:1,ownership:'As confirmed in the project scope',
-      credit:true,terms:'Sample fee credited up to USD 299 toward a qualifying 50+ piece bulk order from this project. Confirm artwork and specifications before sampling.',issued:now(),accepted:now() };
+      credit:true,terms:'Up to USD 299 of this sample fee is credited on a later bulk order of 50 or more pieces of the same silhouette in this project. Shipping collected at checkout is not credited. Confirm artwork and specifications before sampling.',issued:now(),accepted:now() };
     run('UPDATE projects SET detail=? WHERE id=?',JSON.stringify({storeOrder:order.id,
       configuration:selected,sampleQuotes:[quote]}),p.id);
     issue(p,'sample',order.amount,'USD',1,'Custom Sample Pack · '+order.id);
@@ -650,6 +752,7 @@ function completeStoreOrder(order, delivery, source) {
     projectId=p.id;
   }
   run("UPDATE store_orders SET status='paid',delivery=?,project=? WHERE id=?",JSON.stringify(delivery),projectId,order.id);
+  queueOrderReceipt(order, delivery, projectId);
 }
 function stripeDelivery(session, order) {
   const shipping = session.collected_information?.shipping_details || session.shipping_details;
@@ -691,8 +794,8 @@ function processStoreStripeEvent(event,mode) {
     const ref=payment?.order_id || object.metadata?.store_order_id;
     if (typeof ref!=='string' || !/^FORM-[A-F0-9]{16}$/.test(ref)) return;
     const order=get('SELECT * FROM store_orders WHERE id=?',ref);
-    need(order?.mode===mode && object.currency==='usd' && object.amount===order.amount &&
-      Number.isSafeInteger(object.amount_refunded) && object.amount_refunded>0 && object.amount_refunded<=order.amount,
+    need(order?.mode===mode && object.currency==='usd' && object.amount===orderCharge(order) &&
+      Number.isSafeInteger(object.amount_refunded) && object.amount_refunded>0 && object.amount_refunded<=orderCharge(order),
       'Stripe refund does not match this order.',409);
     const attached=stripePayment(order,object.payment_intent);
     if (object.amount_refunded<=attached.refunded) return;
@@ -707,7 +810,7 @@ function processStoreStripeEvent(event,mode) {
   need(order && order.mode===mode && object.mode==='payment' && object.client_reference_id===order.id &&
     (mode==='test' ? /^cs_test_/ : /^cs_live_/).test(object.id || '') &&
     (!order.provider_id || order.provider_id===object.id) &&
-    object.currency==='usd' && object.amount_total===order.amount,'Stripe session does not match this order.',409);
+    object.currency==='usd' && object.amount_total===orderCharge(order),'Stripe session does not match this order.',409);
   if (terminal.includes(event.type)) {
     if (order.status==='pending' && object.payment_status!=='paid') {
       run("UPDATE store_orders SET status=?, provider_id=? WHERE id=?",
@@ -720,6 +823,14 @@ function processStoreStripeEvent(event,mode) {
   if (!order.provider_id) run('UPDATE store_orders SET provider_id=? WHERE id=?',object.id,order.id);
   completeStoreOrder(order,stripeDelivery(object,order),'STRIPE-'+object.id);
   applyStoreRefund(get('SELECT * FROM store_orders WHERE id=?',order.id),payment);
+  if (event.livemode === true && mode === 'live') {
+    const total = orderCharge(order);
+    run('INSERT OR IGNORE INTO purchase_events(id,order_id,amount,currency,transaction_id,livemode,created) VALUES(?,?,?,?,?,?,?)',
+      'purchase:'+object.id, order.id, total, 'usd', object.id, 1, now());
+    if (order.marketing_consent) purchaseQueue.push({
+      value: total/100, currency:'USD', transactionId: object.id, livemode: true
+    });
+  }
 }
 
 async function buffer(req, limit = 32000) {
@@ -774,6 +885,8 @@ const assets = new Map(Object.entries({
   '/streetwear.css':['streetwear.css','text/css; charset=utf-8'],
   '/catalog.js':['catalog.js','application/javascript; charset=utf-8'],
   '/store.js':['store.js','application/javascript; charset=utf-8'],
+  '/shipping.js':['shipping.js','application/javascript; charset=utf-8'],
+  '/consent.js':['consent.js','application/javascript; charset=utf-8'],
   '/street-hero.png':['street-hero.png','image/png'],
   '/street-catalog.png':['street-catalog.png','image/png'],
   '/street-textures.png':['street-textures.png','image/png'],
@@ -788,14 +901,15 @@ const paymentMode = process.env.AIRWALLEX_MODE || 'mock';
 need(['mock','sandbox'].includes(paymentMode),'This local app supports mock and sandbox modes.');
 const accessCode = process.env.OEM_STAFF_CODE || randomBytes(6).toString('hex');
 const company = {
-  name:process.env.OEM_SELLER_NAME || 'ORIVELLE GLOBAL LIMITED',
-  chineseName:process.env.OEM_SELLER_CHINESE_NAME || '遠珩國際有限公司',
-  brn:process.env.OEM_SELLER_BRN || '81631159',
-  address:process.env.OEM_SELLER_ADDRESS || 'RM 518, 5/F, 143 WAI YIP STREET, KWUN TONG, HONG KONG',
+  name:process.env.OEM_SELLER_NAME || '',
+  chineseName:process.env.OEM_SELLER_CHINESE_NAME || '',
+  brn:process.env.OEM_SELLER_BRN || '',
+  address:process.env.OEM_SELLER_ADDRESS || '',
   email:process.env.OEM_SELLER_EMAIL || '',
-  production:process.env.OEM_PRODUCTION_LOCATION || 'Mainland China',
+  production:process.env.OEM_PRODUCTION_LOCATION || '',
   factory:process.env.OEM_FACTORY_NAME || ''
 };
+const replyWithin = process.env.OEM_REPLY_WITHIN || 'We reply within 2 business days, Hong Kong time.';
 const transfer = { beneficiary:process.env.OEM_BANK_BENEFICIARY || '',
   instructions:process.env.OEM_BANK_INSTRUCTIONS || '' };
 let localUrl = 'http://127.0.0.1:'+configuredPort;
@@ -831,9 +945,25 @@ const server = createServer(async (req,res) => {
   try {
     const { port } = server.address();
     const host = req.headers.host;
-    need(['127.0.0.1:'+port,'localhost:'+port].includes(host),'Local demo only.',403);
-    if (req.headers.origin) need(req.headers.origin === 'http://'+host,'Unexpected origin.',403);
+    if (isProduction()) {
+      const origin = new URL(process.env.OEM_PUBLIC_ORIGIN);
+      const names = new Set([origin.host, origin.hostname]);
+      if (!origin.port) {
+        names.add(origin.hostname+':443');
+        names.add(origin.hostname+':80');
+      }
+      need(names.has(host), 'Unknown host.', 403);
+      if (req.headers.origin) need(req.headers.origin === origin.origin, 'Unexpected origin.', 403);
+    } else {
+      need(['127.0.0.1:'+port,'localhost:'+port].includes(host),'Local demo only.',403);
+      if (req.headers.origin) need(req.headers.origin === 'http://'+host,'Unexpected origin.',403);
+    }
     const { pathname } = new URL(req.url,localUrl);
+    if (req.method === 'GET' && legalPaths.has(pathname)) {
+      res.writeHead(200, {'Content-Type':'text/html; charset=utf-8'});
+      res.end(legalDocument(pathname, company, replyWithin));
+      return;
+    }
     if (req.method === 'GET' && assets.has(pathname)) {
       const [asset,type] = assets.get(pathname);
       if (asset.startsWith('street-') && type==='image/jpeg') res.setHeader('Cache-Control','public, max-age=86400');
@@ -842,7 +972,21 @@ const server = createServer(async (req,res) => {
       return;
     }
     if (req.method === 'GET' && pathname === '/api/config') {
-      return send({paymentMode,company,storeMode:stripeMode(),swatchCountries:shippingCountries('swatch'),pricebook});
+      return send({
+        paymentMode, company, storeMode:stripeMode(), swatchCountries:shippingCountries('swatch'), pricebook,
+        allowDemo:!isProduction(), replyWithin,
+        quoteEnv:{
+          OEM_SHIPPING_RATES:process.env.OEM_SHIPPING_RATES || '',
+          OEM_TAX_RATES:process.env.OEM_TAX_RATES || '',
+          OEM_PRODUCTION_LOCATION:process.env.OEM_PRODUCTION_LOCATION || '',
+          OEM_SHIP_ORIGIN:process.env.OEM_SHIP_ORIGIN || ''
+        },
+        pixels:{
+          meta:process.env.META_PIXEL_ID || '',
+          google:process.env.GA_MEASUREMENT_ID || '',
+          tiktok:process.env.TIKTOK_PIXEL_ID || ''
+        }
+      });
     }
     if (req.method==='POST' && pathname==='/api/projects/track') {
       checkTrackingLimit();
@@ -867,7 +1011,7 @@ const server = createServer(async (req,res) => {
         need(Date.now()-Date.parse(order.created)<23*3600000,'This checkout has expired. Start a new order.',409);
         checkoutUrl = order.checkout_url;
         if (!checkoutUrl) {
-          const stripe = await createStripeCheckout(order,process.env.STRIPE_RETURN_ORIGIN || 'http://'+host);
+          const stripe = await createStripeCheckout(order,process.env.STRIPE_RETURN_ORIGIN || (isProduction() ? localUrl : 'http://'+host));
           atomic(() => {
             const current = get('SELECT provider_id FROM store_orders WHERE id=?',order.id);
             need(!current.provider_id || current.provider_id===stripe.providerId,'Checkout session changed.',409);
@@ -878,11 +1022,17 @@ const server = createServer(async (req,res) => {
       }
       return send({id:order.id,checkoutUrl,mode},201);
     }
-    const receipt = pathname.match(/^\/api\/store\/orders\/(FORM-[A-F0-9]{16})(\/simulate)?$/);
+    const receipt = pathname.match(/^\/api\/store\/orders\/(FORM-[A-F0-9]{16})(\/simulate|\/purchase)?$/);
     if (receipt) {
       const order = storeFromRequest(req,receipt[1]);
+      if (req.method==='GET' && receipt[2]==='/purchase') {
+        if (order.mode !== 'live') return send({purchase:null});
+        const row = get('SELECT amount, currency, transaction_id, livemode FROM purchase_events WHERE order_id=?', order.id);
+        if (!row) return send({purchase:null});
+        return send({purchase:{value:row.amount/100, currency:row.currency.toUpperCase(), transactionId:row.transaction_id, livemode:row.livemode===1}});
+      }
       if (req.method==='GET' && !receipt[2]) return send(orderView(order));
-      if (req.method==='POST' && receipt[2]) {
+      if (req.method==='POST' && receipt[2]==='/simulate') {
         need(order.mode==='mock' && stripeMode()==='mock','Simulation is unavailable in Stripe mode.',403);
         const body = await json(req);
         const email = field(body.email,'Email');
@@ -937,6 +1087,7 @@ const server = createServer(async (req,res) => {
       return send({...projectView(p),token:p.token},201);
     }
     if (req.method === 'POST' && pathname === '/api/admin/demo') {
+      if (isProduction()) need(false,'Not found.',404);
       authorize(req);
       const p = atomic(demo);
       return send({ id:p.id },201);
@@ -961,25 +1112,7 @@ const server = createServer(async (req,res) => {
       }));
     }
     const checkout = pathname.match(/^\/api\/buyer\/([\w-]+)\/checkout$/);
-    if (req.method === 'POST' && checkout) {
-      need(paymentMode === 'sandbox','Sandbox mode is not enabled.',404);
-      const body = await json(req);
-      const p = load(checkout[1],false);
-      const bill = get('SELECT * FROM bills WHERE id=? AND project=?',String(body.bill || ''),p.id);
-      need(bill?.stage === 'sample' && bill.status === 'due' && p.state === 'sample_due','Invoice is no longer payable.',409);
-      need(!get('SELECT bill FROM invoice_payment_links WHERE bill=? AND revoked IS NULL',bill.id),'Use the hosted payment link for this invoice.',409);
-      requireClear(p);
-      const { createAirwallexIntent } = await import('./airwallex.js');
-      const intent = await createAirwallexIntent({ bill,requestId:bill.id,intentId:bill.intent });
-      atomic(() => {
-        // Keep the intent mapped even if a quote revision wins the network race.
-        const current = get('SELECT * FROM bills WHERE id=?',bill.id);
-        need(!current.intent || current.intent === intent.intentId,'Payment intent changed. Contact the project owner.',409);
-        run('UPDATE bills SET intent=? WHERE id=?',intent.intentId,bill.id);
-      });
-      need(get('SELECT status FROM bills WHERE id=?',bill.id).status === 'due','The invoice changed. Review the new quote.',409);
-      return send(intent);
-    }
+    if (req.method === 'POST' && checkout) need(false,'Not found.',404);
     const download=pathname.match(/^\/api\/(admin|buyer)\/([\w-]+)\/design-pdf$/);
     if (req.method==='GET' && download) {
       const staff=download[1]==='admin';
@@ -1010,9 +1143,32 @@ const server = createServer(async (req,res) => {
     send({error:status === 500 ? 'Unexpected server error.' : err.message},status);
   }
 });
-server.listen(configuredPort,'127.0.0.1',() => {
-  localUrl = 'http://127.0.0.1:'+server.address().port;
-  console.log('Local demo '+localUrl);
-  console.log('Workbench access code '+accessCode);
+function refuseProductionMisconfig() {
+  if (!isProduction()) return;
+  const problems = [];
+  if (stripeMode() !== 'live') problems.push('STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET and STRIPE_LIVE=true (mock checkout is refused)');
+  if (!String(process.env.OEM_SELLER_EMAIL || '').trim()) problems.push('OEM_SELLER_EMAIL');
+  if (!smtpConfig().configured) problems.push('SMTP_HOST and SMTP_FROM or OEM_SELLER_EMAIL');
+  let origin;
+  try { origin = new URL(process.env.OEM_PUBLIC_ORIGIN || ''); } catch { origin = null; }
+  if (!origin || origin.protocol !== 'https:') problems.push('OEM_PUBLIC_ORIGIN starting with https://');
+  const bind = process.env.OEM_BIND_HOST || '0.0.0.0';
+  if (['127.0.0.1','localhost','::1'].includes(bind)) problems.push('a public bind host (refusing 127.0.0.1-only)');
+  if (problems.length) {
+    process.stderr.write('Refusing to start: '+problems.join('; ')+'\n');
+    process.exit(1);
+  }
+}
+refuseProductionMisconfig();
+server.listen(configuredPort, isProduction() ? (process.env.OEM_BIND_HOST || '0.0.0.0') : '127.0.0.1', () => {
+  const port = server.address().port;
+  localUrl = isProduction() ? process.env.OEM_PUBLIC_ORIGIN.replace(/\/$/, '') : 'http://127.0.0.1:'+port;
+  if (isProduction()) {
+    console.log('Formline '+localUrl);
+    console.log('Stripe webhook '+localUrl+'/api/stripe/webhook');
+  } else {
+    console.log('Local demo '+localUrl);
+    console.log('Workbench access code '+accessCode);
+  }
 });
 

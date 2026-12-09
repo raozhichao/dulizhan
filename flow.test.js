@@ -15,8 +15,8 @@ import { loadPricebook } from './pricebook.js';
 let child, base, directory;
 async function start(extraEnv = {}) {
   child = spawn(process.execPath,['server.js'],{
-    env:{...process.env,OEM_DB:join(directory,'test.sqlite'),PORT:'0',OEM_STAFF_CODE:'test-only',AIRWALLEX_MODE:'mock',
-      STRIPE_SECRET_KEY:'',STRIPE_WEBHOOK_SECRET:'',OEM_PRICEBOOK_FILE:'',...extraEnv},
+    env:{...process.env,NODE_ENV:'test',OEM_PUBLIC:'',OEM_BIND_HOST:'',OEM_DB:join(directory,'test.sqlite'),PORT:'0',OEM_STAFF_CODE:'test-only',AIRWALLEX_MODE:'mock',
+      STRIPE_SECRET_KEY:'',STRIPE_WEBHOOK_SECRET:'',STRIPE_LIVE:'',OEM_PRICEBOOK_FILE:'',...extraEnv},
     stdio:['ignore','pipe','inherit']
   });
   base = await new Promise((resolve,reject)=>{
@@ -294,6 +294,18 @@ test('store mock checkout creates a paid sample project with automatic credit, a
   await request(dispatch,{tracking:'QA-SWATCH'},'sales',403);
   await request(dispatch,{tracking:'QA-SWATCH'},'owner');
   assert.equal((await storeRequest(swatchPath,null,swatchKey)).tracking,'QA-SWATCH');
+  const ratedKey=randomUUID();
+  const rated=await storeRequest('/api/store/checkout',{key:ratedKey,kind:'swatch',country:'US'},null,201);
+  const ratedOrder=await storeRequest('/api/store/orders/'+rated.id,null,ratedKey);
+  assert.equal(ratedOrder.amount,5900);
+  assert.equal(ratedOrder.shipping,7527);
+  assert.equal(ratedOrder.tax,0);
+  assert.match((await storeRequest('/api/store/checkout',{key:randomUUID(),kind:'swatch',country:'DE'},null,409)).error,/VAT/);
+  assert.match((await storeRequest('/api/store/checkout',{key:randomUUID(),kind:'swatch',country:'FR'},null,409)).error,/shipping/i);
+  await storeRequest('/api/store/checkout',{key:randomUUID(),kind:'sample',configuration:street,country:'US'},null,400);
+  const sampleKey=randomUUID();
+  const sampleShip=await storeRequest('/api/store/checkout',{key:sampleKey,kind:'sample',configuration:street,country:'US',withdrawal:'yes'},null,201);
+  assert.equal((await storeRequest('/api/store/orders/'+sampleShip.id,null,sampleKey)).shipping,7527);
 });
 
 test('Stripe webhook handles payment, expiry, cumulative refunds and fulfilment holds',async()=>{
@@ -387,9 +399,18 @@ test('live swatch checkout opens only for enabled DHL countries without changing
     assert.equal(body.get('shipping_address_collection[allowed_countries][0]'),'US');
     assert.equal(body.get('shipping_address_collection[allowed_countries][1]'),'GB');
     assert.equal(body.has('shipping_address_collection[allowed_countries][2]'),false);
-    assert.equal(body.get('shipping_options[0][shipping_rate_data][fixed_amount][amount]'),'0');
+    assert.equal(body.has('shipping_options[0][shipping_rate_data][fixed_amount][amount]'),false);
     assert.equal(body.get('line_items[0][price_data][unit_amount]'),'5900');
+    assert.equal(String(body.get('line_items[0][price_data][product_data][description]')).includes('included'),false);
     return Response.json({id:'cs_live_fixture',url:'https://checkout.stripe.com/c/pay/cs_live_fixture'});
+  }});
+  await createStripeCheckout({...order,shipCountry:'US',shippingCents:7527,taxCents:0},'http://127.0.0.1:4173',{env:approved,fetchImpl:async(_url,{body})=>{
+    assert.equal(body.get('shipping_address_collection[allowed_countries][0]'),'US');
+    assert.equal(body.has('shipping_address_collection[allowed_countries][1]'),false);
+    assert.equal(body.get('line_items[1][price_data][unit_amount]'),'7527');
+    assert.equal(body.get('line_items[1][price_data][product_data][name]'),'Shipping');
+    assert.equal(body.has('shipping_options[0][shipping_rate_data][display_name]'),false);
+    return Response.json({id:'cs_live_ship',url:'https://checkout.stripe.com/c/pay/cs_live_ship'});
   }});
 });
 
@@ -420,10 +441,45 @@ test('published supplier pricing matches exact configurations, with a stable ord
 
 test('Hong Kong payee and one-time Airwallex invoice link are exposed to the right buyer only',async()=>{
   await stop(); await start();
-  const {company}=await request('/api/config');
-  assert.equal(company.name,'ORIVELLE GLOBAL LIMITED');
-  assert.equal(company.brn,'81631159');
-  assert.equal(company.production,'Mainland China');
+  const {company,replyWithin}=await request('/api/config');
+  assert.equal(company.name,'');
+  assert.equal(company.brn,'');
+  assert.equal(company.address,'');
+  assert.equal(company.production,'');
+  assert.match(replyWithin,/2 business days/);
+  for (const path of ['/privacy','/terms','/shipping','/returns','/cancellation','/withdrawal']) {
+    assert.equal((await fetch(base+path)).status,200);
+  }
+  assert.equal((await fetch(base+'/not-a-policy')).status,404);
+  const privacy=await (await fetch(base+'/privacy')).text();
+  assert.match(privacy,/10 MB/);
+  assert.doesNotMatch(privacy,/ORIVELLE|81631159/);
+  const home=await (await fetch(base+'/')).text();
+  for (const phrase of ['项目后台','YKK','Local simulation','DHL shipping included','ORIVELLE','5–7','81631159']) {
+    assert.equal(home.includes(phrase),false,phrase);
+  }
+  assert.match(home,/illustrations/i);
+  const catalogText=await (await fetch(base+'/catalog.js')).text();
+  assert.equal(catalogText.includes('YKK'),false);
+  assert.equal(catalogText.includes('100% cotton'),false);
+  const storeText=await (await fetch(base+'/store.js')).text();
+  assert.equal(storeText.includes('Local simulation'),false);
+  assert.equal(storeText.includes('DHL shipping included'),false);
+  assert.equal(storeText.includes('Simulate payment'),false);
+  const buyerUi=await (await fetch(base+'/app.js')).text();
+  assert.equal(buyerUi.includes('Demo transfer only'),false);
+  assert.equal(buyerUi.includes('Simulate payment'),false);
+  assert.equal(buyerUi.includes('Pay with Airwallex sandbox'),false);
+  assert.equal(buyerUi.includes('Demo terms only'),false);
+  await stop();
+  await start({OEM_SELLER_NAME:'Example Seller Limited',OEM_SELLER_BRN:'00000000',OEM_SELLER_EMAIL:'seller@example.test',OEM_PRODUCTION_LOCATION:'Mainland China'});
+  const configured=(await request('/api/config')).company;
+  assert.equal(configured.name,'Example Seller Limited');
+  assert.equal(configured.brn,'00000000');
+  assert.equal(configured.email,'seller@example.test');
+  assert.equal(configured.production,'Mainland China');
+  await stop();
+  await start();
   const p=await inquiry('sample');
   const peer=await inquiry('sample');
   await staff(p,'sales','quote_sample',sample);
@@ -511,5 +567,31 @@ test('project numbers are sequential per business date, and tracking exposes onl
   assert.ok(!finished.timeline.some(step=>step.code==='production_in_progress'));
   const staffView=await request('/api/admin/'+p.id,null,'sales');
   assert.ok(staffView.mail.some(mail=>mail.body.includes('/#track') && mail.body.includes(p.id)));
+});
+
+test('production refuses loopback, mock checkout, a missing seller email and missing SMTP', async () => {
+  const proc = spawn(process.execPath, ['server.js'], {
+    env:{...process.env, NODE_ENV:'production', OEM_PUBLIC:'', PORT:'0', OEM_BIND_HOST:'127.0.0.1',
+      OEM_DB:join(directory,'prod-refuse.sqlite'), STRIPE_SECRET_KEY:'', STRIPE_WEBHOOK_SECRET:'',
+      STRIPE_LIVE:'', OEM_SELLER_EMAIL:'', SMTP_HOST:'', OEM_PUBLIC_ORIGIN:''},
+    stdio:['ignore','pipe','pipe']
+  });
+  let stderr='';
+  proc.stderr.on('data', chunk => { stderr += chunk; });
+  try {
+    const code = await Promise.race([
+      once(proc,'exit').then(([status]) => status),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('production process hung')), 5000))
+    ]);
+    assert.equal(code, 1);
+    assert.match(stderr, /Refusing to start/);
+    assert.match(stderr, /STRIPE_LIVE=true/);
+    assert.match(stderr, /OEM_SELLER_EMAIL/);
+    assert.match(stderr, /SMTP_HOST/);
+    assert.match(stderr, /127\.0\.0\.1/);
+    assert.doesNotMatch(stderr, /Local demo only/);
+  } finally {
+    if (proc.exitCode === null) proc.kill();
+  }
 });
 

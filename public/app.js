@@ -1,6 +1,7 @@
 import { initializeStore, renderStoreOrder } from './store.js';
 import { sampleSizes } from './catalog.js';
 import { trackForm, renderTrackedProject } from './track.js';
+import { mountConsent } from './consent.js';
 
 const $ = (selector) => document.querySelector(selector);
 const workspace = $('#workspace');
@@ -18,7 +19,7 @@ const states = {
   sample_approved:['Sample approved','Close the sample project or continue to a production quote.'],
   sample_complete:['Sample project closed','You can reopen the project if you decide to request production.'],
   bulk_quote:['Production quote ready','Review the proposed quantity, terms and payment schedule.'],
-  deposit_due:['Production deposit due','Use the agreed PI to transfer the deposit, then report your reference.'],
+  deposit_due:['Production deposit due','Bulk payment is not collected on this page. Your project contact will confirm how the deposit is arranged.'],
   production:['In production','The production team will record the QC outcome.'],
   balance_due:['Final balance due','Review the QC record and settle the remaining balance.'],
   ready:['Ready to release','The project owner will release shipment after checking the project.'],
@@ -59,24 +60,41 @@ async function api(path,body,staff=false) {
   return result;
 }
 function syncConfig() {
-  for (const element of document.querySelectorAll('[data-company]')) {
-    const text = config.company[element.dataset.company];
-    if (text) element.textContent = text;
+  const company = config.company || {};
+  const facts = $('#company-facts');
+  if (facts) {
+    const rows = [];
+    const named = [company.name, company.chineseName].filter(Boolean).join(' · ');
+    if (named) rows.push(['Legal name', named]);
+    if (company.brn) rows.push(['Business registration number', company.brn]);
+    if (company.address) rows.push(['Registered address', company.address]);
+    if (company.production || company.factory) rows.push(['Sampling and production', [company.production, company.factory].filter(Boolean).join(' · ')]);
+    facts.innerHTML = rows.length
+      ? rows.map(([label, value]) => '<dt>'+esc(label)+'</dt><dd>'+esc(value)+'</dd>').join('')
+      : '<p>Legal name, registration number and address are not published yet.</p>';
   }
-  const email=config.company.email?.trim();
+  const footer = $('#footer-seller');
+  if (footer) {
+    const bits = [company.name, company.brn && 'BRN '+company.brn, company.address].filter(Boolean);
+    footer.textContent = bits.length ? bits.join(' · ') : 'Legal seller details are published here after the contracting company is confirmed.';
+  }
+  const email=company.email?.trim();
+  const reply=config.replyWithin || '';
   if (email && /^[^\s@?&#<>]+@[^\s@?&#<>]+\.[^\s@?&#<>]+$/.test(email)) {
     for (const link of document.querySelectorAll('[data-contact-email]')) {
       link.href='mailto:'+email;
       link.textContent=email;
-      link.closest('[data-contact-row]').hidden=false;
+      const row=link.closest('[data-contact-row]');
+      if (row) row.hidden=false;
     }
+    for (const node of document.querySelectorAll('[data-reply-time]')) node.textContent=reply;
   }
 }
 function rolePicker() {
   return select('当前角色','role',roleLabels,role).replace('<select ','<select id="role-picker" ');
 }
 function login(error='') {
-  return '<div class="panel login"><h2>打开本地工作台</h2><p>输入启动终端显示的 Workbench access code。</p>'+
+  return '<div class="panel login"><h2>Staff sign in</h2><p>Enter the workbench access code from the server log.</p>'+
     '<form id="staff-login" class="action-form">'+input('工作台访问码','code','',{type:'password'})+
     select('角色','role',roleLabels,role)+'<div><button class="button">打开工作台</button></div>'+
     '<p class="error" role="alert">'+esc(error)+'</p></form></div>';
@@ -88,7 +106,7 @@ function storeOrders(orders) {
   return '<section class="panel"><h2>样衣包和样卡盒订单</h2>'+orders.map(o=>{
     const shipping=o.delivery;
     const address=shipping?.address ? JSON.parse(shipping.address) : null;
-    const displayAddress=address ? ['line1','line2','city','state','postal_code'].map(k=>address[k]).filter(Boolean).join(', ') : '本地演示';
+    const displayAddress=address ? ['line1','line2','city','state','postal_code'].map(k=>address[k]).filter(Boolean).join(', ') : 'No street address stored';
     return '<div class="bill"><strong>'+esc(o.id)+'</strong> · '+(o.kind==='sample'?'样衣包':'样卡盒')+
       ' · '+fmt(o.amount,'USD')+' · '+esc(status[o.status] || o.status)+
       (o.refunded?' · 已退 '+fmt(o.refunded,'USD'):'')+'<p>'+esc(shipping?.name)+
@@ -102,9 +120,9 @@ function storeOrders(orders) {
 function list(data) {
   const priority = p => p.bills.some(b=>b.status==='reported') ? 0 :
     ({inquiry:1,sample_review:2,balance_due:3}[p.state] ?? 4);
-  return '<div class="workspace-head"><div><p class="eyebrow">LOCAL WORKBENCH</p><h1>项目工作台</h1>'+
-    '<p>切换角色体验报价、跟单、核销和放货。</p></div><div class="row">'+rolePicker()+
-    '<button class="button secondary" type="button" id="seed">添加示例项目</button>'+
+  return '<div class="workspace-head"><div><p class="eyebrow">PROJECT WORKBENCH</p><h1>项目工作台</h1>'+
+    '<p>Switch role to quote, follow production, reconcile a payment or release a shipment.</p></div><div class="row">'+rolePicker()+
+    (config.allowDemo?'<button class="button secondary" type="button" id="seed">添加示例项目</button>':'')+
     '<button class="plain-link" type="button" id="signout">退出</button></div></div>'+
     '<div class="cards metric-grid">'+Object.entries(data.stats).map(([key,stat])=>
       '<section class="panel"><h2>'+(key==='sample'?'仅打样':'有大货意向')+'</h2><p>询价 '+stat.projects+
@@ -113,7 +131,7 @@ function list(data) {
     '</div>'+storeOrders(data.orders)+'<div class="project-list">'+(data.projects.length ? [...data.projects].sort((a,b)=>priority(a)-priority(b)).map(p=>
       '<a href="#staff/'+esc(p.id)+'"><strong>'+esc(p.buyer.company)+'</strong><span>'+esc(p.id)+' · '+esc(states[p.state][0])+
       (p.bills.some(b=>b.status==='reported')?' · 转账待核销':'')+(p.paymentHold?' · 收款异常':'')+'</span></a>').join('') :
-      '<p>尚无项目。可从官网提交询价，或添加示例项目。</p>')+'</div>';
+      '<p>尚无项目。可从官网提交询价。'+(config.allowDemo?' 或添加示例项目。':'')+'</p>')+'</div>';
 }
 
 function sampleQuote(q) {
@@ -162,14 +180,9 @@ function pay(bill,p,staff) {
       esc(bill.hostedPaymentUrl)+'">Pay this invoice with Airwallex</a><p>Payment appears here after finance verifies the transaction.</p>';
   }
   if (bill.stage==='sample') {
-    if (config.paymentMode==='sandbox') return act('checkout','Pay with Airwallex sandbox','',fields);
-    return '<div class="row">'+act('mock_pay','Simulate successful card payment','',fields)+
-      act('mock_fail','Simulate decline','',fields,true)+'</div>';
+    return '<p>Sample fees placed on the storefront are paid by card before this project opens. This invoice is not a second checkout.</p>';
   }
-  return '<p class="muted">Demo transfer only · Beneficiary '+esc(p.transfer?.beneficiary || 'to be confirmed')+
-    ' · Include project reference '+esc(p.id)+' in the transfer.</p>'+
-    (p.transfer?.instructions?'<p>'+esc(p.transfer.instructions)+'</p>':'')+
-    act('bank_report','Report bank transfer',input('Transfer reference','note'),fields);
+  return '<p>Bulk production is inquiry only. This page does not take a card payment or a transfer for a bulk invoice.</p>';
 }
 function salesForm(p,sample,bulk) {
   const st=p.state;
@@ -182,7 +195,7 @@ function salesForm(p,sample,bulk) {
       input('交付物','deliverables',sample?.deliverables || 'Pattern and one physical sample')+
       input('纸样归属','ownership',sample?.ownership || 'Buyer after sample payment')+
       select('允许大货抵扣','credit',yn,sample?.credit?'yes':'no')+
-      input('价格、周期、额外修改和取消条款','note',sample?.terms || 'One fit revision included. Demo terms only.',{multiline:true}));
+      input('价格、周期、额外修改和取消条款','note',sample?.terms || 'One fit revision included. Extra revisions, freight and duties are quoted before they are charged.',{multiline:true}));
   }
   if (['sample_approved','bulk_quote','deposit_due','production','balance_due','ready'].includes(st)) {
     return act('quote_bulk',bulk?'发布大货报价新版':'发布大货报价',
@@ -194,7 +207,7 @@ function salesForm(p,sample,bulk) {
         select('应用打样费抵扣','credit',yn,bulk?.sampleCredit?'yes':'no'))+
       input('颜色 / 尺码 / 数量','breakdown',bulk?.breakdown || 'Navy and chalk · S to XL · 500 units total',{multiline:true})+
       input('交付条款','delivery',bulk?.delivery || 'EXW · agreed production site')+
-      input('生产、交期和变更条款','note',bulk?.terms || 'QC before final balance. Demo terms only.',{multiline:true}));
+      input('生产、交期和变更条款','note',bulk?.terms || 'QC before the final balance. Lead time is confirmed on this quote, not on the website.',{multiline:true}));
   }
   return '';
 }
@@ -341,7 +354,7 @@ function project(p,staff) {
         '</section>'+(staff?'<section class="panel">'+financePanel(p)+'</section>':'')+'</div><aside>'+
         '<section class="panel"><h2>Project activity</h2><ol class="timeline">'+[...p.events].reverse().map(e=>
           '<li>'+esc(e.label)+'<small>'+esc(when(e.created))+(staff?' · '+esc(e.actor):'')+'</small></li>').join('')+'</ol></section>'+
-        (staff?'<section class="panel"><h2>本地邮件预览</h2>'+p.mail.map(m=>'<details class="quote-card"><summary>'+esc(m.subject)+
+        (staff?'<section class="panel"><h2>Email outbox</h2>'+p.mail.map(m=>'<details class="quote-card"><summary>'+esc(m.subject)+
           '</summary><p>'+esc(m.recipient)+'</p><p>'+esc(m.body)+'</p></details>').join('')+'</section>':'')+'</aside></div>';
 }
 function route() {
@@ -501,7 +514,9 @@ document.addEventListener('click',event=>{
 });
 $('#restore').hidden=!localStorage.getItem('buyer-token');
 window.addEventListener('hashchange',()=>{ if (route().isWorkspace) window.scrollTo(0,0); render(); });
-try { config=await api('/api/config'); syncConfig(); } catch { /* Local configuration falls back to demo. */ }
+try { config=await api('/api/config'); syncConfig(); } catch { /* The page still renders when configuration cannot be loaded. */ }
+window.__formlinePixels = config.pixels || {};
+mountConsent();
 initializeStore(config,workspace,render);
 render();
 

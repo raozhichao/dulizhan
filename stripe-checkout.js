@@ -20,6 +20,10 @@ export async function createStripeCheckout(order, origin, { env=process.env, fet
   if (!countries.length) throw fail('Swatch shipping is not available for online checkout yet.',409);
   const destination = origin+'/#order/'+order.id;
   const offer = offers[order.kind];
+  const pinned = String(order.ship_country || order.shipCountry || '').toUpperCase();
+  const allowed = pinned ? [pinned] : countries;
+  const shippingCents = Number(order.shipping_cents || order.shippingCents || 0);
+  const taxCents = Number(order.tax_cents || order.taxCents || 0);
   const data = new URLSearchParams({
     mode:'payment',
     'payment_method_types[0]':'card',
@@ -31,20 +35,31 @@ export async function createStripeCheckout(order, origin, { env=process.env, fet
     'line_items[0][price_data][unit_amount]':String(order.amount),
     'line_items[0][price_data][product_data][name]':offer.name,
     'line_items[0][price_data][product_data][description]':order.kind==='sample' ?
-      'Custom garment sampling. Apply up to USD 299 to a qualifying bulk order.' :
-      swatchCount+' fabric and wash swatches. DHL shipping included to eligible destinations.',
+      'Custom garment sampling. Up to USD 299 may be credited on a qualifying 50+ piece bulk order of the same silhouette. Shipping is a separate line.' :
+      swatchCount+' fabric and wash swatches. Shipping is charged separately.',
     'line_items[0][quantity]':'1',
     success_url:destination,
     cancel_url:destination,
     expires_at:String(Math.floor(Date.parse(order.created)/1000)+86400)
   });
-  countries.forEach((country,i)=>data.set('shipping_address_collection[allowed_countries]['+i+']',country));
-  if (order.kind==='swatch') {
-    data.set('shipping_options[0][shipping_rate_data][type]','fixed_amount');
-    data.set('shipping_options[0][shipping_rate_data][fixed_amount][amount]','0');
-    data.set('shipping_options[0][shipping_rate_data][fixed_amount][currency]','usd');
-    data.set('shipping_options[0][shipping_rate_data][display_name]','DHL shipping included');
+  let line = 1;
+  if (shippingCents > 0) {
+    data.set('line_items['+line+'][price_data][currency]','usd');
+    data.set('line_items['+line+'][price_data][unit_amount]',String(shippingCents));
+    data.set('line_items['+line+'][price_data][product_data][name]','Shipping');
+    data.set('line_items['+line+'][price_data][product_data][description]','Charged separately. Recorded 0.5 kg DHL Express public base rate for the selected destination.');
+    data.set('line_items['+line+'][quantity]','1');
+    line += 1;
   }
+  if (taxCents > 0) {
+    const euuk = ['AT','BE','DK','FI','FR','DE','IE','IT','LU','NL','PT','ES','SE','GB'].includes(pinned);
+    data.set('line_items['+line+'][price_data][currency]','usd');
+    data.set('line_items['+line+'][price_data][unit_amount]',String(taxCents));
+    data.set('line_items['+line+'][price_data][product_data][name]', euuk ? 'VAT' : 'Tax');
+    data.set('line_items['+line+'][price_data][product_data][description]','Configured destination rate. Not a tax-vendor calculation.');
+    data.set('line_items['+line+'][quantity]','1');
+  }
+  allowed.forEach((country,i)=>data.set('shipping_address_collection[allowed_countries]['+i+']',country));
   let response, payload;
   try {
     response=await fetchImpl('https://api.stripe.com/v1/checkout/sessions',{

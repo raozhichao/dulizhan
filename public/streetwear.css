@@ -28,3 +28,19 @@ body{background:var(--paper);color:var(--ink);font-family:system-ui,Arial,sans-s
 .track-timeline{list-style:none;margin:0;padding:0}.track-step{position:relative;display:grid;grid-template-columns:24px 1fr;gap:13px;padding:8px 0 19px}.track-step:not(:last-child)::before{content:"";position:absolute;left:11px;top:25px;bottom:-5px;border-left:1px solid var(--line)}.track-dot{position:relative;z-index:1;width:23px;height:23px;display:grid;place-items:center;border-radius:50%;border:1px solid #777e69;background:#f6f5ed;font-size:.81rem;font-weight:900}.track-step.done .track-dot{background:var(--ink);color:white}.track-step.current .track-dot{background:var(--green);border:2px solid var(--ink)}.track-step.current h3{font-weight:850}.track-step h3{margin:0 0 4px}.track-step .track-meta{font-size:.86rem;color:#4d5547;margin:0}.track-step.pending h3{color:#50564d}
 @media(max-width:850px){.nav nav a[href="#finishes"]{display:none}}
 @media(max-width:520px){.footer .wrap{flex-wrap:wrap;padding-block:15px}.tracking-page .form{grid-template-columns:1fr}}
+.hero-plain{border:1px solid var(--line);padding:28px;background:#f7f6f1;align-self:end}
+.hero-plain p:last-child{margin-bottom:0}
+.check{display:flex;gap:10px;align-items:flex-start;font-size:.88rem}
+.check input{margin-top:.35rem}
+.legal-notice,.ship-quote{font-size:.88rem;color:#3c4336}
+.legal{padding:42px 0 72px}
+.legal h1{font-size:clamp(2.2rem,5vw,3.4rem);margin-bottom:.4rem}
+.legal h2{font-size:1.35rem;margin:1.4rem 0 .4rem}
+.legal li{margin:.2rem 0}
+.rate-table{border-collapse:collapse;width:100%;max-width:420px}
+.rate-table th,.rate-table td{text-align:left;border-bottom:1px solid var(--line);padding:8px 10px 8px 0}
+.footer nav{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center}
+.footer .wrap{align-items:flex-start}
+.consent{position:fixed;right:16px;bottom:16px;left:16px;z-index:30;max-width:560px;background:#fff;border:1px solid var(--line);padding:16px 18px;box-shadow:0 10px 28px rgba(0,0,0,.08)}
+.consent p{margin:0 0 12px}
+nav[aria-label="Legal"],nav[aria-label="Policies"]{display:flex;flex-wrap:wrap;gap:10px 16px}

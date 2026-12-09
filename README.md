@@ -1,6 +1,6 @@
 # 服装 OEM/ODM 独立站方案
 
-本项目用英文询价站、买家项目页和内部工作台，模拟从客户发需求到大货发运的完整流程。以**一个项目编号、可追溯的报价版本、每个付款节点一张账单**组织业务。演示使用虚构公司与样例数据，默认启用模拟在线付款和人工模拟银行到账。生产服务器和真实商户启用留到后续阶段。
+本项目用英文询价站、买家项目页和内部工作台，按**一个项目编号、可追溯的报价版本、每个付款节点一张账单**组织服装 OEM / ODM。本地运行仍是演示：只监听本机，结账可以模拟。`NODE_ENV=production` 时，进程在公网地址、正式 Stripe、卖家邮箱和 SMTP 未齐之前拒绝启动，页面也不再发布未核验的公司主体。
 
 ## 本地运行与验收
 
@@ -19,11 +19,30 @@ node server.js
 4. 销售发大货报价，买家接受后查看预付款账单。由买家提交转账参考，财务按到账流水、实际金额与币种核销。
 5. 预付款到账后运营推进大货，记录质检。通过质检后收尾款，到账后录入物流信息并标记发运。买家可核对进度、账单和发运信息，确认收货后完成项目。
 
-工作台使用启动生成的共用访问码，或使用 OEM_STAFF_CODE 指定本地访问码。授权后可通过选择器切换销售、跟单与质检、财务、负责人角色。生产环境应配置真实登录、权限隔离、操作审计和独立账号。
+工作台使用启动生成的共用访问码，或使用 `OEM_STAFF_CODE` 指定本地访问码。授权后可通过选择器切换销售、跟单与质检、财务、负责人角色。英文店面导航不再链到工作台。生产环境关闭「添加示例项目」。独立账号登录还没有接上，上线前不要把 `#staff` 暴露给顾客。
+
+## 生产环境变量
+
+`NODE_ENV=production`（或 `OEM_PUBLIC=true`）时，缺任一项就拒绝启动，并且不会只绑定 `127.0.0.1`，也不会输出 “Local demo only”。不要把密钥写进仓库、README 或聊天。
+
+| 变量 | 作用 |
+| --- | --- |
+| `OEM_PUBLIC_ORIGIN` | 站点的 `https://` 根地址。Host 必须与它一致。Stripe webhook 为该地址下的 `/api/stripe/webhook` |
+| `OEM_BIND_HOST` | 监听地址，默认 `0.0.0.0`。不能是 `127.0.0.1`、`localhost` 或 `::1` |
+| `STRIPE_SECRET_KEY` | 正式密钥。未同时具备下面两项时不会进入 live |
+| `STRIPE_WEBHOOK_SECRET` | Stripe webhook 签名密钥 |
+| `STRIPE_LIVE` | 必须为 `true`。否则即使放了正式密钥也仍是模拟，生产进程会拒绝启动 |
+| `OEM_SELLER_EMAIL` | 顾客能看到的邮箱。生产环境必填，旁边有回复时间 |
+| `SMTP_HOST` | 事务邮件服务器。询价、状态和付款收据都发到顾客邮箱，outbox 只作备份 |
+| `SMTP_PORT` | 默认 `587`，走 STARTTLS。`465` 或 `SMTP_SECURE=true` 时直接 TLS |
+| `SMTP_FROM` | 发件人。不设则用 `OEM_SELLER_EMAIL` |
+| `SMTP_USER` / `SMTP_PASS` | 服务器要求认证时才设 |
+
+可选，且未设置时页面留空或走上面的默认运费表：`OEM_SELLER_NAME`、`OEM_SELLER_CHINESE_NAME`、`OEM_SELLER_BRN`、`OEM_SELLER_ADDRESS`、`OEM_FACTORY_NAME`、`OEM_PRODUCTION_LOCATION`、`OEM_SHIP_ORIGIN`、`OEM_REPLY_WITHIN`、`OEM_SWATCH_DHL_COUNTRIES`、`OEM_SHIPPING_RATES`（国家代码=美元分）、`OEM_TAX_RATES`（国家代码=百分数）、`STRIPE_RETURN_ORIGIN`。营销脚本默认不加载。只有顾客允许营销之后，并且付款来自正式 Stripe webhook，才会使用 `META_PIXEL_ID`、`META_CAPI_TOKEN`、`GA_MEASUREMENT_ID`、`TIKTOK_PIXEL_ID`。不注入 GTM。不在这里写任何密钥样例。
 
 ## 街头服装首站与 Stripe
 
-「Private Design Inquiry」接受客户自有设计、草图和 Tech Pack。附件可选，单份 PDF 上限 10 MB。文件保存在项目数据库中，买家凭私有项目链接下载，运营通过工作台下载，网页目录没有附件公开地址。设置 `OEM_SELLER_EMAIL` 为你确认的 Gmail 地址后重启，咨询区和公司信息区会显示可点击的邮件联系方式。未设置时不展示占位地址。
+「Private Design Inquiry」接受客户自有设计、草图和 Tech Pack。附件可选，单份 PDF 上限 10 MB。文件保存在项目数据库中，买家凭私有项目链接下载，运营通过工作台下载，网页目录没有附件公开地址。设置 `OEM_SELLER_EMAIL` 后重启，咨询区和公司信息区会显示该邮箱，并写明回复时间（默认两个工作日，可用 `OEM_REPLY_WITHIN` 改写）。未设置时不展示占位地址。生产环境该变量为空则拒绝启动。
 
 ### 合作编号与客户查询
 
@@ -31,7 +50,7 @@ node server.js
 
 官网导航及页脚的 **Track Your Project** 使用编号和原提交邮箱查询，无需账号。页面只显示已记录的项目节点、可用的报价规格以及 DHL/FedEx 官网追踪链接。金额、设计文件、内部记录和审批入口仍需独立的私有链接。后台继续沿用原有打样、寄出、验货等操作。未来的跟单功能可录入样品完成日、大货完成日及包裹预计送达，明确来源后再展示。
 
-官网信任区与样衣、大货报价已配置香港签约与收款主体 **ORIVELLE GLOBAL LIMITED（遠珩國際有限公司）**，BRN **81631159**，生产环节由中国内地工厂负责。工厂法定名称可通过 `OEM_FACTORY_NAME` 补充，生产城市可通过 `OEM_PRODUCTION_LOCATION` 设置。
+页面上的法定名称、中文名称、BRN 和登记地址只来自 `OEM_SELLER_NAME`、`OEM_SELLER_CHINESE_NAME`、`OEM_SELLER_BRN`、`OEM_SELLER_ADDRESS`。这些变量未设置时留空，不发布任何默认主体。仓库里没有公司注册处查册结果，不能把某一香港公司写成已经核验的签约方。工厂法定名称用 `OEM_FACTORY_NAME`，未设置就保持空白。生产地用 `OEM_PRODUCTION_LOCATION`。出货地含 Hong Kong 或香港时，运费表用香港一行，否则用中国内地一行。
 
 **单张账单的一次性支付链接**可在财务角色打开待付账单后添加。先在香港公司的 Airwallex 后台创建与订单金额、币种一致的一次性链接，再关联到对应账单。买家在私有项目页点 **Pay this invoice with Airwallex** 打开托管支付页。财务从 Airwallex 后台核对到账后登记交易编号，网站不根据买家打开链接或返回页面自动入账。换报价前先在 Airwallex 停用旧链接，再在工作台登记停用。 [Airwallex 香港付款链接](https://www.airwallex.com/en-hk/payments/payment-links)
 
@@ -39,10 +58,10 @@ node server.js
 
 | 固定价入口 | 本地可验证流程 | 上线实物验收 |
 | --- | --- | --- |
-| **Custom Sample Pack — USD 299** | 买家选规格后去结账，到账自动生成关联打样项目。买家补 Tech Pack，销售后续对同项目 50+ 件大货报价自动抵扣最多 USD 299 | 核对一件实体样衣与一轮改样的实际成本、纸样归属、例外工艺与可兑现交期。5–7 个工作日只是规格确认后的首样计划目标，国际快递单独按国家确认 |
-| **Fabric & Wash Swatch Box — USD 59** | 核销后进入样卡盒履约队列。负责人录入 DHL 运单号，收据可查询。已限制可发目的地 | 打一套实物再校验 18 片内容和 DHL 计费重量。建议 7 片基布（300/400/500/600 GSM 至少各一片）、7 片不同水洗、4 片印绣或辅料。核对包装、目的国限制、签收时效与保本价。以已开仓目的地和实际线路校准结账白名单 |
+| **Custom Sample Pack — USD 299，不含运费** | 买家选规格并确认定制样衣的撤回说明后去结账。运费另计。到账自动生成关联打样项目。买家补 Tech Pack，销售后续对同项目同基型 50+ 件大货报价抵扣最多 USD 299 | 核对一件实体样衣与一轮改样的实际成本、纸样归属和例外工艺。页面不写交期天数。国际快递按结账运费收取，超重先确认再发 |
+| **Fabric & Wash Swatch Box — USD 59，不含运费** | 核销后进入样卡盒履约队列。负责人录入 DHL 运单号，收据可查询。结账另加已记录的运费，不写包邮 | 打一套实物再校验 18 片内容和 DHL 计费重量。建议 7 片基布、7 片不同水洗、4 片印绣或辅料。核对包装、目的国限制与承运商发票。只对有运费记录的目的地开放结账 |
 
-`$59 − 样卡与包装 − DHL 实际运费 − 支付手续费 − 补寄损耗` 是单盒广告前贡献。把样衣包抵扣计入同一项目毛利，避免把 $299 在打样和大货收入中算两次。上线前用实际物料、打样工时和运费代替假设。上架图片现在用内置图像生成的示意照，包括一张落肩重磅卫衣工业摄影主图、一组五款基型加样卡盒的目录照，以及一组酸洗、日晒褪色、发泡印和辅料微距。正式站用获授权的实拍替换。
+`$59` 不含运费。单盒贡献要再减去样卡、包装、结账时另收的运费、支付手续费和补寄损耗。把样衣包抵扣计入同一项目毛利，避免把 $299 在打样和大货收入中算两次。上架图片是生成的示意图。首屏不再放成衣主图。目录和材质图标注为示意图。`atelier.jpg` 未放到页面上。有授权实拍之前不要把它或这些生成图说成已确认的产品照片。页面不写未获书面确认的拉链品牌、固定成分或 5–7 日交期。
 
 ### 打版交接与实物验收
 
@@ -53,7 +72,7 @@ node server.js
 | 五款基型各一张尺码表、主要尺寸公差、面料成分和实测克重。卫衣及针织注明水洗前后的尺寸和克重 | 对照商品规格，确认宽松程度、落肩、领口、帽兜、拉链和下摆 |
 | 每款各 50/100/300/500 件的同规格裸胚价、每色 MOQ、样衣费和工艺加价，注明工艺起订及备料时间 | 校准网页预估区间和可接单组合。按同一计价口径核算大货抵扣后的毛利 |
 | 18 片样卡实物和对应标识，按 `public/catalog.js` 的 7 片基布、7 片染洗和 4 片工艺核对。记录色卡批次和补货来源 | 确保首单交付包含网页展示的内容。保留一套封样供复验 |
-| 样卡盒及样衣各一套封包后的重量与三边尺寸，加主要国家的 DHL 报价、附加费、预计时效和保留运单 | 核实 $59 含运是否保本。只对核实过的线路开放含运选项 |
+| 样卡盒及样衣各一套封包后的重量与三边尺寸，加主要国家的 DHL 报价、附加费、预计时效和保留运单 | 页面不承诺包邮。结账运费与这里的记录分开收取。超过 0.5 kg 或出现燃油、偏远附加费时，先邮件确认再发运 |
 
 首单内部演练从「规格已确认」记录打版起点。跟单在样衣版本中提交首件完成记录，再单独录入 DHL 运单号。买家确认样衣签收后，项目分开显示打版记录间隔和运输记录间隔。这里显示自然日，供应商的 5–7 个工作日目标按实际工作日历核对。买家确认签收与确认版型各有记录。实测有依据后再向各线路承诺时效。
 
@@ -66,11 +85,11 @@ node server.js
 | 中国内地 | ¥505 ≈ $75.27 | ¥642 ≈ $95.70 |
 | 香港 | HK$651 ≈ $83.46 | HK$866 ≈ $111.03 |
 
-香港服务点的 Express Easy 是另一套公价。0.5 kg 美国 HK$578，英国／德国 HK$648，仍高于 $59。两套方案都需要实际协议价或渠道价才可能支撑包邮。 [香港 DHL Express Easy](https://www.dhl.com/discover/en-hk/personal-shipper/dhl-express-easy)
+香港服务点的 Express Easy 是另一套公价。0.5 kg 美国 HK$578，英国／德国 HK$648，仍高于 $59。站点因此不把运费包进售价。 [香港 DHL Express Easy](https://www.dhl.com/discover/en-hk/personal-shipper/dhl-express-easy)
 
 - **包装**应以封箱实际外尺寸和毛重核对。以 DHL 体积重除数 5000 计，24 × 18 × 5 cm 是 0.432 kg 体积重。毛重若也不超过 0.5 kg，可试报 0.5 kg 档。25 × 20 × 6 cm 是 0.6 kg，按该公价表会进 1 kg 档。 [DHL 计重规则](https://mydhl.express.dhl/content/dam/downloads/hk/en/rate-guide/service_and_rate_guide_hk_en_2026.pdf.coredownload.pdf)
 - **运费上限**等于 $59 减去样卡包装、收单及汇兑、补寄损耗和目标单盒贡献。例如四项分别按 $10、$3、$4、$10 做情景估算，DHL 全包价上限就是 $32。这些成本是假设，用实际称重、揽件地、收件邮编、燃油和区域附加费替换后再决定。
-- **货架设置**。本地模拟和 Stripe 测试仍可演练目录里的目的地。实收时在 `OEM_SWATCH_DHL_COUNTRIES` 填实际核准的国家代码，例如 `US,GB`。留空时样卡盒显示运费询价入口。Stripe 会话只接受设置内的目的地，$59 金额和样衣包入口保持原样。
+- **货架设置**。样卡盒售价是 USD 59，运费另计，页面不写 DHL 包邮。默认运费是 2026-11-25 记录的 0.5 kg 公价基础运费（中国内地到美国 USD 75.27、到英国或德国 USD 95.70；香港到美国 USD 83.46、到英国或德国 USD 111.03），只含基础运费，不含燃油和偏远附加费。正式样卡结账还要落在 `OEM_SWATCH_DHL_COUNTRIES` 里，例如 `US,GB`。留空时样卡盒不提供在线结账。欧盟和英国在 `OEM_TAX_RATES` 写明增值税百分数之前不能结账，以便付款按钮前展示含税总价。美国销售税未配置时页面写明本单不代收，本店不调用税服务商。
 
 ### 珠三角打版询价顺序（2026-11-25）
 
@@ -126,7 +145,7 @@ stripe listen --events checkout.session.completed,checkout.session.async_payment
 | 项目、报价、账单、付款、审计 | SQLite 和 Node 内置 `node:sqlite` | 本地用 SQLite。正式环境迁 PostgreSQL，并保留数据库唯一约束和事务状态更新 |
 | 企业邮箱 | 本地邮件预览 | 接事务邮件 SMTP/API，配置 SPF、DKIM、DMARC，并监控退信 |
 | Tech Pack、样衣与质检文件 | 以需求记录或附件链接交接 | 私有对象存储、客户限时下载、访问控制和按项目归档 |
-| 刷卡、银行转账 | 打样费支持模拟刷卡与可选 Airwallex 沙箱，大货走人工核账 | 接收款商提供的托管收银台和 Webhook。大货银行转账按合同账单核销 |
+| 刷卡、银行转账 | 店面样衣包和样卡盒走 Stripe。公网不提供模拟转账或 Airwallex 沙箱付款。大货只保留询价 | 生产进程只在正式 Stripe 就绪时启动。大货款项不在这个网站上收 |
 
 当前使用的开源基础组件是 [Node.js GitHub](https://github.com/nodejs/node) 和 [SQLite 官方源码镜像](https://github.com/sqlite/sqlite)。如果未来要经营标准款货架、自助下单和发货，可评估 [WordPress GitHub](https://github.com/WordPress/WordPress) 与 [WooCommerce GitHub](https://github.com/woocommerce/woocommerce)。WooCommerce 后台可以按一张订单一笔收款处理，也可作为转型时的方案。托管收银台与银行通道由支付服务商提供，按商户合同计费。 [Node SQLite 文档](https://nodejs.org/docs/latest-v24.x/api/sqlite.html) · [WooCommerce 订单付款文档](https://woocommerce.com/document/managing-orders/paying-for-orders/)
 
@@ -138,7 +157,7 @@ stripe listen --events checkout.session.completed,checkout.session.async_payment
 
 银行受益人和模拟付款指引可通过 `OEM_BANK_BENEFICIARY` 与 `OEM_BANK_INSTRUCTIONS` 设置。它们出现在已有大货账单的私有项目页。演示请使用虚构收款资料。
 
-首页示意照片由 [Collab Media / Unsplash](https://unsplash.com/photos/a-woman-using-a-sewing-machine-to-sew-clothes-upKXvfgKABY) 提供，上线时替换成你有权使用的工厂照片。
+`public/atelier.jpg` 记为 [Collab Media / Unsplash](https://unsplash.com/photos/a-woman-using-a-sewing-machine-to-sew-clothes-upKXvfgKABY)，当前页面不引用它。核对授权之前不要放上页面。
 
 ### 启用 Airwallex 沙箱
 
@@ -182,5 +201,5 @@ stripe listen --events checkout.session.completed,checkout.session.async_payment
 
 1. **本地模拟**验证标准成单，以及未付预付款无法排产、未通过质检或未收齐尾款无法放货。记录失败付款重试和本地数据重启后是否保留。
 2. **支付沙箱**用服务商测试商户和独立密钥，验证成功、失败、取消、异步完成、签名错误、重复及乱序通知、少付或币种错误、退款。Stripe 可用 CLI 转发测试事件。Airwallex 用其测试账户和独立 webhook 配置。 [Stripe 本地监听](https://docs.stripe.com/webhooks#local-listener) · [Airwallex 沙箱文档](https://www.airwallex.com/docs/developer-tools/sandbox-environment)
-3. **上线前**将演示主体、案例与模拟数据替换为真实资料。启用域名 HTTPS、真实登录、邮件、私有文件访问、服务器端密钥管理、数据库备份与恢复演练。将演示角色切换和模拟付款留在测试环境。
+3. **上线前**只填已经核验、且与 Stripe 进件一致的法定名称、地址、BRN 和邮箱。不要依赖仓库里的默认公司。启用域名 HTTPS、真实登录、SMTP、私有文件访问、服务器端密钥管理和数据库备份。模拟付款留在非生产进程。上架图仍是生成示意图，主图已从首屏撤下；有授权实拍之前不要把它们说成产品照片。
 4. **真实小额验收**用获批的正式账户完成一笔可追踪的打样付款及退款，核对网站记录、收款商交易、手续费和结算流水。再用同一项目编号验证大货银行转账核销，确认受益人与 PI 一致后开放收款。

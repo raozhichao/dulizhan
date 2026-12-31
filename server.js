@@ -781,7 +781,18 @@ const assets = new Map(Object.entries({
   '/street-hero-1448.jpg':['street-hero-1448.jpg','image/jpeg'],
   '/street-catalog.jpg':['street-catalog.jpg','image/jpeg'],
   '/street-textures.jpg':['street-textures.jpg','image/jpeg'],
-  '/atelier.jpg':['atelier.jpg','image/jpeg']
+  '/atelier.jpg':['atelier.jpg','image/jpeg'],
+  '/resources/':['resources/index.html','text/html; charset=utf-8'],
+  '/custom-hoodie-manufacturer/':['custom-hoodie-manufacturer/index.html','text/html; charset=utf-8'],
+  '/custom-t-shirt-manufacturer/':['custom-t-shirt-manufacturer/index.html','text/html; charset=utf-8'],
+  '/custom-zip-up-hoodie-manufacturer/':['custom-zip-up-hoodie-manufacturer/index.html','text/html; charset=utf-8'],
+  '/custom-sweatpants-manufacturer/':['custom-sweatpants-manufacturer/index.html','text/html; charset=utf-8'],
+  '/custom-waffle-knit-manufacturer/':['custom-waffle-knit-manufacturer/index.html','text/html; charset=utf-8'],
+  '/custom-hoodie-sample-process/':['custom-hoodie-sample-process/index.html','text/html; charset=utf-8'],
+  '/custom-hoodie-moq/':['custom-hoodie-moq/index.html','text/html; charset=utf-8'],
+  '/oem-vs-odm-streetwear/':['oem-vs-odm-streetwear/index.html','text/html; charset=utf-8'],
+  '/sitemap.xml':['sitemap.xml','application/xml; charset=utf-8'],
+  '/robots.txt':['robots.txt','text/plain; charset=utf-8']
 }));
 const configuredPort = Number(process.env.PORT || 4173);
 const paymentMode = process.env.AIRWALLEX_MODE || 'mock';

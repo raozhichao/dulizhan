@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- TODO: replace relative loc values with absolute URLs once the production domain is set. -->
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>/</loc></url>
+  <url><loc>/custom-hoodie-manufacturer/</loc></url>
+  <url><loc>/custom-hoodie-sample-process/</loc></url>
+  <url><loc>/custom-hoodie-moq/</loc></url>
+  <url><loc>/oem-vs-odm-streetwear/</loc></url>
+  <url><loc>/custom-t-shirt-manufacturer/</loc></url>
+  <url><loc>/custom-zip-up-hoodie-manufacturer/</loc></url>
+  <url><loc>/custom-sweatpants-manufacturer/</loc></url>
+  <url><loc>/custom-waffle-knit-manufacturer/</loc></url>
+  <url><loc>/resources/</loc></url>
+</urlset>

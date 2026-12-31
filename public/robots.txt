@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+# Sitemap: add absolute sitemap URL once the production domain is set.
